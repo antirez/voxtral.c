@@ -196,9 +196,25 @@ static int parse_header(safetensors_file_t *sf) {
                 int depth = 1;
                 p++;
                 while (*p && depth > 0) {
-                    if (*p == '{') depth++;
-                    else if (*p == '}') depth--;
-                    p++;
+                    if (*p == '"') {
+                        p++;
+                        while (*p && *p != '"') {
+                            if (*p == '\\') {
+                                p++;
+                                if (!*p) break;
+                            }
+                            p++;
+                        }
+                        if (*p == '"') p++;
+                    } else if (*p == '{') {
+                        depth++;
+                        p++;
+                    } else if (*p == '}') {
+                        depth--;
+                        p++;
+                    } else {
+                        p++;
+                    }
                 }
             }
             continue;

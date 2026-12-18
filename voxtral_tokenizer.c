@@ -134,6 +134,13 @@ static int parse_str(const char **p, char *out, int max_len) {
         (*p)++;
     }
     out[i] = '\0';
+    while (**p && **p != '"') {
+        if (**p == '\\') {
+            (*p)++;
+            if (!**p) break;
+        }
+        (*p)++;
+    }
     if (**p == '"') (*p)++;
     return 0;
 }
@@ -193,7 +200,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
-    if (size <= 0) { fclose(f); return NULL; }
+    if (size <= 0 || size > 64L * 1024L * 1024L) { fclose(f); return NULL; }
     fseek(f, 0, SEEK_SET);
 
     char *json = (char *)malloc(size + 1);
