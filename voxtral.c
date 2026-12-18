@@ -90,10 +90,15 @@ extern int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf);
  * Adapter Weight Loading
  * ======================================================================== */
 
-static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
+static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name,
+                                  int64_t expected_numel) {
     const safetensor_t *t = safetensors_find(sf, name);
     if (!t) {
         fprintf(stderr, "adapter: weight not found: %s\n", name);
+        return NULL;
+    }
+    if (safetensor_numel(t) != expected_numel) {
+        fprintf(stderr, "adapter: unexpected shape for %s\n", name);
         return NULL;
     }
     return safetensors_get_bf16_direct(sf, t);
@@ -101,9 +106,11 @@ static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
 
 static int vox_adapter_load(vox_adapter_t *adapter, safetensors_file_t *sf) {
     adapter->linear0_weight_bf16 = load_bf16_direct(sf,
-        "mm_streams_embeddings.embedding_module.audio_language_projection.0.weight");
+        "mm_streams_embeddings.embedding_module.audio_language_projection.0.weight",
+        (int64_t)VOX_DEC_DIM * (VOX_ENC_DIM * VOX_DOWNSAMPLE));
     adapter->linear1_weight_bf16 = load_bf16_direct(sf,
-        "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight");
+        "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight",
+        (int64_t)VOX_DEC_DIM * VOX_DEC_DIM);
 
     if (!adapter->linear0_weight_bf16 || !adapter->linear1_weight_bf16) return -1;
     return 0;
@@ -114,17 +121,29 @@ static int vox_adapter_load(vox_adapter_t *adapter, safetensors_file_t *sf) {
  * ======================================================================== */
 
 vox_ctx_t *vox_load(const char *model_dir) {
+    if (!model_dir || !model_dir[0]) return NULL;
+
     vox_ctx_t *ctx = (vox_ctx_t *)calloc(1, sizeof(vox_ctx_t));
     if (!ctx) return NULL;
 
-    strncpy(ctx->model_dir, model_dir, sizeof(ctx->model_dir) - 1);
+    if (strlen(model_dir) >= sizeof(ctx->model_dir)) {
+        fprintf(stderr, "vox_load: model_dir too long\n");
+        free(ctx);
+        return NULL;
+    }
+    memcpy(ctx->model_dir, model_dir, strlen(model_dir) + 1);
     ctx->delay_tokens = 6; /* 480ms default */
     ctx->use_bf16 = 1; /* bf16 mmap direct mode */
     ctx->kv_cache_fp16 = 0; /* default: fp32 KV cache */
 
     /* Open safetensors file */
     char path[1024];
-    snprintf(path, sizeof(path), "%s/consolidated.safetensors", model_dir);
+    int pn = snprintf(path, sizeof(path), "%s/consolidated.safetensors", model_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "vox_load: model path too long\n");
+        free(ctx);
+        return NULL;
+    }
 
     if (vox_verbose >= 2)
         fprintf(stderr, "Loading model from %s\n", path);
@@ -553,19 +572,24 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
 
         /* Transpose mel [n_new_mel, 128] -> [128, n_new_mel] */
         float *conv_in = (float *)malloc((size_t)VOX_MEL_BINS * n_new_mel * sizeof(float));
+        if (!conv_in) return NULL;
         for (int f = 0; f < n_new_mel; f++)
             for (int m = 0; m < VOX_MEL_BINS; m++)
                 conv_in[m * n_new_mel + f] = mel_new[f * VOX_MEL_BINS + m];
 
         conv0_new_len = n_new_mel;
         conv0_new = (float *)malloc((size_t)dim * conv0_new_len * sizeof(float));
+        if (!conv0_new) { free(conv_in); return NULL; }
         vox_causal_conv1d(conv0_new, conv_in, enc->conv0_weight, enc->conv0_bias,
                           VOX_MEL_BINS, dim, n_new_mel, 3, 1);
         vox_gelu(conv0_new, dim * conv0_new_len);
         free(conv_in);
 
         /* Save last 2 mel frames (column-major [128, 2]) */
-        if (!s->mel_tail) s->mel_tail = (float *)calloc((size_t)VOX_MEL_BINS * 2, sizeof(float));
+        if (!s->mel_tail) {
+            s->mel_tail = (float *)calloc((size_t)VOX_MEL_BINS * 2, sizeof(float));
+            if (!s->mel_tail) { free(conv0_new); return NULL; }
+        }
         int ts = n_new_mel >= 2 ? n_new_mel - 2 : 0;
         int tc = n_new_mel >= 2 ? 2 : n_new_mel;
         memset(s->mel_tail, 0, (size_t)VOX_MEL_BINS * 2 * sizeof(float));
@@ -578,6 +602,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
         /* Subsequent chunks: prepend mel_tail for conv0 boundary */
         int padded_mel_len = 2 + n_new_mel;
         float *conv_in = (float *)malloc((size_t)VOX_MEL_BINS * padded_mel_len * sizeof(float));
+        if (!conv_in) return NULL;
         for (int m = 0; m < VOX_MEL_BINS; m++) {
             conv_in[m * padded_mel_len + 0] = s->mel_tail[m * 2 + 0];
             conv_in[m * padded_mel_len + 1] = s->mel_tail[m * 2 + 1];
@@ -586,6 +611,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
         }
 
         float *conv0_full = (float *)malloc((size_t)dim * padded_mel_len * sizeof(float));
+        if (!conv0_full) { free(conv_in); return NULL; }
         vox_causal_conv1d(conv0_full, conv_in, enc->conv0_weight, enc->conv0_bias,
                           VOX_MEL_BINS, dim, padded_mel_len, 3, 1);
         vox_gelu(conv0_full, dim * padded_mel_len);
@@ -594,6 +620,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
         /* Discard first 2 (from overlap, contaminated by zero-pad) */
         conv0_new_len = n_new_mel;
         conv0_new = (float *)malloc((size_t)dim * conv0_new_len * sizeof(float));
+        if (!conv0_new) { free(conv0_full); return NULL; }
         for (int d = 0; d < dim; d++)
             memcpy(conv0_new + (size_t)d * conv0_new_len,
                    conv0_full + (size_t)d * padded_mel_len + 2,
@@ -621,6 +648,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
         if (new_res && conv0_new_len > 0) {
             if (!s->conv0_residual)
                 s->conv0_residual = (float *)malloc((size_t)dim * sizeof(float));
+            if (!s->conv0_residual) { free(conv0_new); return NULL; }
             for (int d = 0; d < dim; d++)
                 s->conv0_residual[d] = conv0_new[(size_t)d * conv0_new_len + conv0_new_len - 1];
         }
@@ -631,6 +659,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
 
     /* Build feed buffer [dim, feed_total] column-major */
     float *feed = (float *)malloc((size_t)dim * feed_total * sizeof(float));
+    if (!feed) { free(conv0_new); return NULL; }
     int fpos = 0;
 
     /* Copy old residual first (before overwriting with new) */
@@ -650,6 +679,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
     if (new_res) {
         if (!s->conv0_residual)
             s->conv0_residual = (float *)malloc((size_t)dim * sizeof(float));
+        if (!s->conv0_residual) { free(feed); free(conv0_new); return NULL; }
         for (int d = 0; d < dim; d++)
             s->conv0_residual[d] = conv0_new[(size_t)d * conv0_new_len + conv0_new_len - 1];
     }
@@ -670,6 +700,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
         /* Subsequent: prepend conv0_tail (2 frames) for boundary context */
         conv1_in_len = 2 + feed_total;
         conv1_in = (float *)malloc((size_t)dim * conv1_in_len * sizeof(float));
+        if (!conv1_in) { free(feed); return NULL; }
         for (int d = 0; d < dim; d++) {
             conv1_in[(size_t)d * conv1_in_len + 0] = s->conv0_tail[d * 2 + 0];
             conv1_in[(size_t)d * conv1_in_len + 1] = s->conv0_tail[d * 2 + 1];
@@ -681,7 +712,14 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
     }
 
     /* Update conv0_tail from last 2 of feed (before freeing feed) */
-    if (!s->conv0_tail) s->conv0_tail = (float *)calloc((size_t)dim * 2, sizeof(float));
+    if (!s->conv0_tail) {
+        s->conv0_tail = (float *)calloc((size_t)dim * 2, sizeof(float));
+        if (!s->conv0_tail) {
+            if (!is_first) free(conv1_in);
+            free(feed);
+            return NULL;
+        }
+    }
     for (int d = 0; d < dim; d++) {
         s->conv0_tail[d * 2 + 0] = feed[(size_t)d * feed_total + feed_total - 2];
         s->conv0_tail[d * 2 + 1] = feed[(size_t)d * feed_total + feed_total - 1];
@@ -691,6 +729,11 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
     /* conv1_in_len is always even → conv1 output count = conv1_in_len / 2 */
     int conv1_out_len = conv1_in_len / 2;
     float *conv1_out = (float *)malloc((size_t)dim * conv1_out_len * sizeof(float));
+    if (!conv1_out) {
+        if (is_first) free(feed);
+        else free(conv1_in);
+        return NULL;
+    }
     vox_causal_conv1d(conv1_out, conv1_in, enc->conv1_weight, enc->conv1_bias,
                       dim, dim, conv1_in_len, 3, 2);
     vox_gelu(conv1_out, dim * conv1_out_len);
@@ -705,6 +748,7 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
 
     /* Transpose [dim, result_len] -> [result_len, dim] (row-major) */
     float *result = (float *)malloc((size_t)result_len * dim * sizeof(float));
+    if (!result) { free(conv1_out); return NULL; }
     for (int si = 0; si < result_len; si++)
         for (int d = 0; d < dim; d++)
             result[(size_t)si * dim + d] = conv1_out[(size_t)d * conv1_out_len + conv1_discard + si];
@@ -829,6 +873,11 @@ static void stream_run_encoder(vox_stream_t *s) {
     if (usable > 0) {
         /* Build a combined buffer: residual + new encoder output */
         float *combined = (float *)malloc((size_t)usable * VOX_ENC_DIM * sizeof(float));
+        if (!combined) {
+            free(enc_out);
+            vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
+            return;
+        }
         int pos = 0;
 
         /* Copy residual positions first */
@@ -881,6 +930,12 @@ static void stream_run_encoder(vox_stream_t *s) {
     if (leftover > 0) {
         if (!s->enc_residual)
             s->enc_residual = (float *)malloc(3 * VOX_ENC_DIM * sizeof(float));
+        if (!s->enc_residual) {
+            s->enc_residual_count = 0;
+            free(enc_out);
+            vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
+            return;
+        }
         /* The leftover comes from the end of enc_out (after what we used from enc_out) */
         int enc_used = usable - s->enc_residual_count;
         if (enc_used < 0) enc_used = 0;
@@ -1195,7 +1250,8 @@ vox_stream_t *vox_stream_init(vox_ctx_t *ctx) {
 
     /* Load tokenizer */
     char tok_path[1024];
-    snprintf(tok_path, sizeof(tok_path), "%s/tekken.json", ctx->model_dir);
+    int tn = snprintf(tok_path, sizeof(tok_path), "%s/tekken.json", ctx->model_dir);
+    if (tn < 0 || (size_t)tn >= sizeof(tok_path)) { free(s); return NULL; }
     s->tokenizer = vox_tokenizer_load(tok_path);
     if (!s->tokenizer) { free(s); return NULL; }
 
@@ -1346,6 +1402,7 @@ char *vox_transcribe_audio(vox_ctx_t *ctx, const float *samples, int n_samples) 
     size_t text_cap = 1024;
     size_t text_len = 0;
     char *text = (char *)malloc(text_cap);
+    if (!text) { vox_stream_free(s); return NULL; }
     text[0] = '\0';
 
     const char *tokens[64];
@@ -1355,7 +1412,9 @@ char *vox_transcribe_audio(vox_ctx_t *ctx, const float *samples, int n_samples) 
             size_t piece_len = strlen(tokens[i]);
             if (text_len + piece_len + 1 > text_cap) {
                 while (text_len + piece_len + 1 > text_cap) text_cap *= 2;
-                text = (char *)realloc(text, text_cap);
+                char *tmp = (char *)realloc(text, text_cap);
+                if (!tmp) { free(text); vox_stream_free(s); return NULL; }
+                text = tmp;
             }
             memcpy(text + text_len, tokens[i], piece_len);
             text_len += piece_len;
@@ -1489,6 +1548,7 @@ char *vox_transcribe_stdin(vox_ctx_t *ctx) {
         size_t text_cap = 1024;
         size_t text_len = 0;
         char *text = (char *)malloc(text_cap);
+        if (!text) { vox_stream_free(s); return NULL; }
         text[0] = '\0';
 
         const char *tokens[64];
@@ -1498,7 +1558,9 @@ char *vox_transcribe_stdin(vox_ctx_t *ctx) {
                 size_t piece_len = strlen(tokens[i]);
                 if (text_len + piece_len + 1 > text_cap) {
                     while (text_len + piece_len + 1 > text_cap) text_cap *= 2;
-                    text = (char *)realloc(text, text_cap);
+                    char *tmp = (char *)realloc(text, text_cap);
+                    if (!tmp) { free(text); vox_stream_free(s); return NULL; }
+                    text = tmp;
                 }
                 memcpy(text + text_len, tokens[i], piece_len);
                 text_len += piece_len;
@@ -1529,6 +1591,7 @@ char *vox_transcribe_stdin(vox_ctx_t *ctx) {
     size_t text_cap = 1024;
     size_t text_len = 0;
     char *text = (char *)malloc(text_cap);
+    if (!text) { vox_stream_free(s); return NULL; }
     text[0] = '\0';
 
     /* Read loop */
@@ -1555,7 +1618,9 @@ char *vox_transcribe_stdin(vox_ctx_t *ctx) {
                 size_t piece_len = strlen(tokens[i]);
                 if (text_len + piece_len + 1 > text_cap) {
                     while (text_len + piece_len + 1 > text_cap) text_cap *= 2;
-                    text = (char *)realloc(text, text_cap);
+                    char *tmp = (char *)realloc(text, text_cap);
+                    if (!tmp) { free(text); vox_stream_free(s); return NULL; }
+                    text = tmp;
                 }
                 memcpy(text + text_len, tokens[i], piece_len);
                 text_len += piece_len;

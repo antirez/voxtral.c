@@ -29,19 +29,29 @@
 
 #define ENC_PREFIX "mm_streams_embeddings.embedding_module.whisper_encoder"
 
-static float *load_f32(safetensors_file_t *sf, const char *name) {
+static float *load_f32(safetensors_file_t *sf, const char *name,
+                       int64_t expected_numel) {
     const safetensor_t *t = safetensors_find(sf, name);
     if (!t) {
         fprintf(stderr, "encoder: weight not found: %s\n", name);
         return NULL;
     }
+    if (safetensor_numel(t) != expected_numel) {
+        fprintf(stderr, "encoder: unexpected shape for %s\n", name);
+        return NULL;
+    }
     return safetensors_get_f32(sf, t);
 }
 
-static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
+static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name,
+                                  int64_t expected_numel) {
     const safetensor_t *t = safetensors_find(sf, name);
     if (!t) {
         fprintf(stderr, "encoder: weight not found: %s\n", name);
+        return NULL;
+    }
+    if (safetensor_numel(t) != expected_numel) {
+        fprintf(stderr, "encoder: unexpected shape for %s\n", name);
         return NULL;
     }
     return safetensors_get_bf16_direct(sf, t);
@@ -49,18 +59,20 @@ static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
 
 int vox_encoder_load(vox_encoder_t *enc, safetensors_file_t *sf) {
     char name[512];
+    int64_t qkv_dim = (int64_t)VOX_ENC_HEADS * VOX_ENC_HEAD_DIM;
 
     /* Conv stem (small, always f32) */
     snprintf(name, sizeof(name), "%s.conv_layers.0.conv.weight", ENC_PREFIX);
-    enc->conv0_weight = load_f32(sf, name);
+    enc->conv0_weight = load_f32(sf, name, (int64_t)VOX_ENC_DIM * VOX_MEL_BINS * 3);
     snprintf(name, sizeof(name), "%s.conv_layers.0.conv.bias", ENC_PREFIX);
-    enc->conv0_bias = load_f32(sf, name);
+    enc->conv0_bias = load_f32(sf, name, VOX_ENC_DIM);
     snprintf(name, sizeof(name), "%s.conv_layers.1.conv.weight", ENC_PREFIX);
-    enc->conv1_weight = load_f32(sf, name);
+    enc->conv1_weight = load_f32(sf, name, (int64_t)VOX_ENC_DIM * VOX_ENC_DIM * 3);
     snprintf(name, sizeof(name), "%s.conv_layers.1.conv.bias", ENC_PREFIX);
-    enc->conv1_bias = load_f32(sf, name);
+    enc->conv1_bias = load_f32(sf, name, VOX_ENC_DIM);
 
-    if (!enc->conv0_weight || !enc->conv1_weight) return -1;
+    if (!enc->conv0_weight || !enc->conv0_bias ||
+        !enc->conv1_weight || !enc->conv1_bias) return -1;
 
     /* Transformer layers */
     for (int i = 0; i < VOX_ENC_LAYERS; i++) {
@@ -69,37 +81,41 @@ int vox_encoder_load(vox_encoder_t *enc, safetensors_file_t *sf) {
 
         /* Large matmul weights: bf16 mmap direct */
         snprintf(name, sizeof(name), "%s.%d.attention.wq.weight", lp, i);
-        l->wq_weight_bf16 = load_bf16_direct(sf, name);
+        l->wq_weight_bf16 = load_bf16_direct(sf, name, qkv_dim * VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.attention.wk.weight", lp, i);
-        l->wk_weight_bf16 = load_bf16_direct(sf, name);
+        l->wk_weight_bf16 = load_bf16_direct(sf, name, qkv_dim * VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.attention.wv.weight", lp, i);
-        l->wv_weight_bf16 = load_bf16_direct(sf, name);
+        l->wv_weight_bf16 = load_bf16_direct(sf, name, qkv_dim * VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.attention.wo.weight", lp, i);
-        l->wo_weight_bf16 = load_bf16_direct(sf, name);
+        l->wo_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_ENC_DIM * qkv_dim);
         snprintf(name, sizeof(name), "%s.%d.feed_forward.w1.weight", lp, i);
-        l->w1_weight_bf16 = load_bf16_direct(sf, name);
+        l->w1_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_ENC_HIDDEN * VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.feed_forward.w2.weight", lp, i);
-        l->w2_weight_bf16 = load_bf16_direct(sf, name);
+        l->w2_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_ENC_DIM * VOX_ENC_HIDDEN);
         snprintf(name, sizeof(name), "%s.%d.feed_forward.w3.weight", lp, i);
-        l->w3_weight_bf16 = load_bf16_direct(sf, name);
+        l->w3_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_ENC_HIDDEN * VOX_ENC_DIM);
 
         /* Small weights: biases and norms (always f32) */
         snprintf(name, sizeof(name), "%s.%d.attention.wq.bias", lp, i);
-        l->wq_bias = load_f32(sf, name);
+        l->wq_bias = load_f32(sf, name, qkv_dim);
         /* wk has NO bias */
         snprintf(name, sizeof(name), "%s.%d.attention.wv.bias", lp, i);
-        l->wv_bias = load_f32(sf, name);
+        l->wv_bias = load_f32(sf, name, qkv_dim);
         snprintf(name, sizeof(name), "%s.%d.attention.wo.bias", lp, i);
-        l->wo_bias = load_f32(sf, name);
+        l->wo_bias = load_f32(sf, name, VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.attention_norm.weight", lp, i);
-        l->attention_norm = load_f32(sf, name);
+        l->attention_norm = load_f32(sf, name, VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.feed_forward.w2.bias", lp, i);
-        l->w2_bias = load_f32(sf, name);
+        l->w2_bias = load_f32(sf, name, VOX_ENC_DIM);
         snprintf(name, sizeof(name), "%s.%d.ffn_norm.weight", lp, i);
-        l->ffn_norm = load_f32(sf, name);
+        l->ffn_norm = load_f32(sf, name, VOX_ENC_DIM);
 
         if (!l->wq_weight_bf16 || !l->wk_weight_bf16 ||
-            !l->wv_weight_bf16 || !l->wo_weight_bf16) {
+            !l->wv_weight_bf16 || !l->wo_weight_bf16 ||
+            !l->w1_weight_bf16 || !l->w2_weight_bf16 ||
+            !l->w3_weight_bf16 || !l->wq_bias || !l->wv_bias ||
+            !l->wo_bias || !l->attention_norm || !l->w2_bias ||
+            !l->ffn_norm) {
             fprintf(stderr, "encoder: failed to load layer %d weights\n", i);
             return -1;
         }
@@ -110,7 +126,7 @@ int vox_encoder_load(vox_encoder_t *enc, safetensors_file_t *sf) {
 
     /* Final norm */
     snprintf(name, sizeof(name), "%s.transformer.norm.weight", ENC_PREFIX);
-    enc->norm = load_f32(sf, name);
+    enc->norm = load_f32(sf, name, VOX_ENC_DIM);
 
     if (!enc->norm) return -1;
     return 0;
