@@ -4,6 +4,7 @@
  */
 
 #include "voxtral_safetensors.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+
+#define SAFETENSORS_MAX_HEADER_SIZE (64ULL * 1024ULL * 1024ULL)
 
 /* Minimal JSON parser for safetensors header */
 
@@ -27,6 +30,7 @@ static int parse_string(const char **p, char *out, size_t max_len) {
     while (**p && **p != '"' && i < max_len - 1) {
         if (**p == '\\') {
             (*p)++;
+            if (!**p) break;
             if (**p == 'n') out[i++] = '\n';
             else if (**p == 't') out[i++] = '\t';
             else if (**p == 'r') out[i++] = '\r';
@@ -47,14 +51,16 @@ static int parse_string(const char **p, char *out, size_t max_len) {
 
 static int64_t parse_int(const char **p) {
     skip_whitespace(p);
-    int64_t val = 0;
+    uint64_t val = 0;
     int neg = 0;
     if (**p == '-') { neg = 1; (*p)++; }
     while (**p >= '0' && **p <= '9') {
-        val = val * 10 + (**p - '0');
+        uint64_t digit = (uint64_t)(**p - '0');
+        if (val > ((uint64_t)INT64_MAX - digit) / 10) return -1;
+        val = val * 10 + digit;
         (*p)++;
     }
-    return neg ? -val : val;
+    return neg ? -(int64_t)val : (int64_t)val;
 }
 
 static safetensor_dtype_t parse_dtype(const char *s) {
@@ -98,25 +104,33 @@ static int parse_tensor_entry(const char **p, safetensor_t *t) {
             if (**p != '[') return -1;
             (*p)++;
             t->ndim = 0;
-            while (**p && **p != ']' && t->ndim < 8) {
+            while (**p && **p != ']') {
                 skip_whitespace(p);
                 if (**p == ',') { (*p)++; continue; }
-                t->shape[t->ndim++] = parse_int(p);
+                if (**p == ']') break;
+                if (t->ndim >= 8) return -1;
+                int64_t dim = parse_int(p);
+                if (dim < 0) return -1;
+                t->shape[t->ndim++] = dim;
             }
-            if (**p == ']') (*p)++;
+            if (**p != ']') return -1;
+            (*p)++;
         } else if (strcmp(key, "data_offsets") == 0) {
             if (**p != '[') return -1;
             (*p)++;
             skip_whitespace(p);
-            size_t start = (size_t)parse_int(p);
+            int64_t start_i = parse_int(p);
             skip_whitespace(p);
-            if (**p == ',') (*p)++;
+            if (**p != ',') return -1;
+            (*p)++;
             skip_whitespace(p);
-            size_t end = (size_t)parse_int(p);
-            t->data_offset = start;
-            t->data_size = end - start;
+            int64_t end_i = parse_int(p);
             skip_whitespace(p);
-            if (**p == ']') (*p)++;
+            if (**p != ']') return -1;
+            (*p)++;
+            if (start_i < 0 || end_i < start_i) return -1;
+            t->data_offset = (size_t)start_i;
+            t->data_size = (size_t)(end_i - start_i);
         } else {
             /* Skip unknown value */
             if (**p == '"') {
@@ -215,12 +229,12 @@ safetensors_file_t *safetensors_open(const char *path) {
         return NULL;
     }
 
-    size_t file_size = (size_t)st.st_size;
-    if (file_size < 8) {
+    if (st.st_size < 8) {
         fprintf(stderr, "safetensors_open: file too small\n");
         close(fd);
         return NULL;
     }
+    size_t file_size = (size_t)st.st_size;
 
     void *data = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
@@ -234,7 +248,8 @@ safetensors_file_t *safetensors_open(const char *path) {
     uint64_t header_size = 0;
     memcpy(&header_size, data, 8);
 
-    if (header_size > file_size - 8) {
+    if (header_size > file_size - 8 ||
+        header_size > SAFETENSORS_MAX_HEADER_SIZE) {
         fprintf(stderr, "safetensors_open: invalid header size\n");
         munmap(data, file_size);
         return NULL;
@@ -250,6 +265,10 @@ safetensors_file_t *safetensors_open(const char *path) {
     sf->data = data;
     sf->file_size = file_size;
     sf->header_size = (size_t)header_size;
+    if (!sf->path) {
+        safetensors_close(sf);
+        return NULL;
+    }
 
     /* Copy header JSON for parsing */
     sf->header_json = malloc(header_size + 1);
@@ -306,8 +325,11 @@ const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t
 }
 
 int64_t safetensor_numel(const safetensor_t *t) {
+    if (!t || t->ndim < 0 || t->ndim > 8) return -1;
     int64_t n = 1;
     for (int i = 0; i < t->ndim; i++) {
+        if (t->shape[i] < 0) return -1;
+        if (t->shape[i] > 0 && n > INT64_MAX / t->shape[i]) return -1;
         n *= t->shape[i];
     }
     return n;
@@ -354,14 +376,23 @@ static float f16_to_f32(uint16_t f16) {
 }
 
 float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t) {
+    if (!sf || !t) return NULL;
     int64_t n = safetensor_numel(t);
     if (n <= 0) return NULL;
 
-    /* Validate element count fits within data region */
-    size_t elem_size = (t->dtype == DTYPE_F32) ? 4 : 2;
-    if ((size_t)n * elem_size > t->data_size) return NULL;
+    size_t elem_size = 0;
+    if (t->dtype == DTYPE_F32) elem_size = 4;
+    else if (t->dtype == DTYPE_F16 || t->dtype == DTYPE_BF16) elem_size = 2;
+    else {
+        fprintf(stderr, "safetensors_get_f32: unsupported dtype\n");
+        return NULL;
+    }
 
-    float *out = malloc(n * sizeof(float));
+    /* Validate element count fits within data region */
+    if ((size_t)n > t->data_size / elem_size) return NULL;
+    if ((size_t)n > SIZE_MAX / sizeof(float)) return NULL;
+
+    float *out = malloc((size_t)n * sizeof(float));
     if (!out) return NULL;
 
     const void *data = safetensors_data(sf, t);
@@ -410,21 +441,25 @@ uint16_t *safetensors_get_bf16(const safetensors_file_t *sf, const safetensor_t 
 
     int64_t n = safetensor_numel(t);
     if (n <= 0) return NULL;
+    if ((size_t)n > t->data_size / sizeof(uint16_t)) return NULL;
+    if ((size_t)n > SIZE_MAX / sizeof(uint16_t)) return NULL;
 
     const void *data = safetensors_data(sf, t);
     if (!data) return NULL;
 
-    uint16_t *out = (uint16_t *)malloc(n * sizeof(uint16_t));
+    uint16_t *out = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
     if (!out) return NULL;
 
-    memcpy(out, data, n * sizeof(uint16_t));
+    memcpy(out, data, (size_t)n * sizeof(uint16_t));
     return out;
 }
 
 uint16_t *safetensors_get_bf16_direct(const safetensors_file_t *sf, const safetensor_t *t) {
     if (!sf || !t) return NULL;
     if (t->dtype != DTYPE_BF16) return NULL;
-    if ((size_t)safetensor_numel(t) * 2 > t->data_size) return NULL;
+    int64_t n = safetensor_numel(t);
+    if (n <= 0) return NULL;
+    if ((size_t)n > t->data_size / sizeof(uint16_t)) return NULL;
     return (uint16_t *)safetensors_data(sf, t);
 }
 

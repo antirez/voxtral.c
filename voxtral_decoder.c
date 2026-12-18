@@ -28,19 +28,29 @@
  * Weight Loading
  * ======================================================================== */
 
-static float *load_f32(safetensors_file_t *sf, const char *name) {
+static float *load_f32(safetensors_file_t *sf, const char *name,
+                       int64_t expected_numel) {
     const safetensor_t *t = safetensors_find(sf, name);
     if (!t) {
         fprintf(stderr, "decoder: weight not found: %s\n", name);
         return NULL;
     }
+    if (safetensor_numel(t) != expected_numel) {
+        fprintf(stderr, "decoder: unexpected shape for %s\n", name);
+        return NULL;
+    }
     return safetensors_get_f32(sf, t);
 }
 
-static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
+static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name,
+                                  int64_t expected_numel) {
     const safetensor_t *t = safetensors_find(sf, name);
     if (!t) {
         fprintf(stderr, "decoder: weight not found: %s\n", name);
+        return NULL;
+    }
+    if (safetensor_numel(t) != expected_numel) {
+        fprintf(stderr, "decoder: unexpected shape for %s\n", name);
         return NULL;
     }
     return safetensors_get_bf16_direct(sf, t);
@@ -48,10 +58,13 @@ static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
 
 int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf) {
     char name[512];
+    int64_t q_dim = (int64_t)VOX_DEC_HEADS * VOX_DEC_HEAD_DIM;
+    int64_t kv_dim = (int64_t)VOX_DEC_KV_HEADS * VOX_DEC_HEAD_DIM;
 
     /* Token embeddings (large, bf16 mmap direct) */
     dec->tok_embeddings_bf16 = load_bf16_direct(sf,
-        "mm_streams_embeddings.embedding_module.tok_embeddings.weight");
+        "mm_streams_embeddings.embedding_module.tok_embeddings.weight",
+        (int64_t)VOX_VOCAB_SIZE * VOX_DEC_DIM);
     if (!dec->tok_embeddings_bf16) return -1;
 
     /* Transformer layers */
@@ -60,38 +73,42 @@ int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf) {
 
         /* Ada RMS norm MLP (small, always f32) */
         snprintf(name, sizeof(name), "layers.%d.ada_rms_norm_t_cond.0.weight", i);
-        l->ada_norm_down = load_f32(sf, name);
+        l->ada_norm_down = load_f32(sf, name, (int64_t)VOX_ADA_NORM_DIM * VOX_DEC_DIM);
         snprintf(name, sizeof(name), "layers.%d.ada_rms_norm_t_cond.2.weight", i);
-        l->ada_norm_up = load_f32(sf, name);
+        l->ada_norm_up = load_f32(sf, name, (int64_t)VOX_DEC_DIM * VOX_ADA_NORM_DIM);
 
         /* Attention (large matmul weights: bf16 mmap direct) */
         snprintf(name, sizeof(name), "layers.%d.attention.wq.weight", i);
-        l->wq_weight_bf16 = load_bf16_direct(sf, name);
+        l->wq_weight_bf16 = load_bf16_direct(sf, name, q_dim * VOX_DEC_DIM);
         snprintf(name, sizeof(name), "layers.%d.attention.wk.weight", i);
-        l->wk_weight_bf16 = load_bf16_direct(sf, name);
+        l->wk_weight_bf16 = load_bf16_direct(sf, name, kv_dim * VOX_DEC_DIM);
         snprintf(name, sizeof(name), "layers.%d.attention.wv.weight", i);
-        l->wv_weight_bf16 = load_bf16_direct(sf, name);
+        l->wv_weight_bf16 = load_bf16_direct(sf, name, kv_dim * VOX_DEC_DIM);
         snprintf(name, sizeof(name), "layers.%d.attention.wo.weight", i);
-        l->wo_weight_bf16 = load_bf16_direct(sf, name);
+        l->wo_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_DEC_DIM * q_dim);
 
         /* Norms (small, always f32) */
         snprintf(name, sizeof(name), "layers.%d.attention_norm.weight", i);
-        l->attention_norm = load_f32(sf, name);
+        l->attention_norm = load_f32(sf, name, VOX_DEC_DIM);
 
         /* FFN (large matmul weights: bf16 mmap direct) */
         snprintf(name, sizeof(name), "layers.%d.feed_forward.w1.weight", i);
-        l->w1_weight_bf16 = load_bf16_direct(sf, name);
+        l->w1_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_DEC_HIDDEN * VOX_DEC_DIM);
         snprintf(name, sizeof(name), "layers.%d.feed_forward.w2.weight", i);
-        l->w2_weight_bf16 = load_bf16_direct(sf, name);
+        l->w2_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_DEC_DIM * VOX_DEC_HIDDEN);
         snprintf(name, sizeof(name), "layers.%d.feed_forward.w3.weight", i);
-        l->w3_weight_bf16 = load_bf16_direct(sf, name);
+        l->w3_weight_bf16 = load_bf16_direct(sf, name, (int64_t)VOX_DEC_HIDDEN * VOX_DEC_DIM);
 
         /* Norms (small, always f32) */
         snprintf(name, sizeof(name), "layers.%d.ffn_norm.weight", i);
-        l->ffn_norm = load_f32(sf, name);
+        l->ffn_norm = load_f32(sf, name, VOX_DEC_DIM);
 
-        if (!l->wq_weight_bf16 || !l->wk_weight_bf16 ||
-            !l->wv_weight_bf16 || !l->wo_weight_bf16) {
+        if (!l->ada_norm_down || !l->ada_norm_up ||
+            !l->wq_weight_bf16 || !l->wk_weight_bf16 ||
+            !l->wv_weight_bf16 || !l->wo_weight_bf16 ||
+            !l->attention_norm || !l->w1_weight_bf16 ||
+            !l->w2_weight_bf16 || !l->w3_weight_bf16 ||
+            !l->ffn_norm) {
             fprintf(stderr, "decoder: failed to load layer %d\n", i);
             return -1;
         }
@@ -101,7 +118,7 @@ int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf) {
     }
 
     /* Final norm */
-    dec->norm = load_f32(sf, "norm.weight");
+    dec->norm = load_f32(sf, "norm.weight", VOX_DEC_DIM);
     if (!dec->norm) return -1;
 
     return 0;

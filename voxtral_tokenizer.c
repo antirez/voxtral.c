@@ -97,6 +97,7 @@ static int parse_str(const char **p, char *out, int max_len) {
     while (**p && **p != '"' && i < max_len - 1) {
         if (**p == '\\') {
             (*p)++;
+            if (!**p) break;
             if (**p == 'n') out[i++] = '\n';
             else if (**p == 't') out[i++] = '\t';
             else if (**p == 'r') out[i++] = '\r';
@@ -161,7 +162,7 @@ static void skip_value(const char **p) {
     } else if (**p == '{') {
         int d = 1; (*p)++;
         while (**p && d > 0) {
-            if (**p == '"') { (*p)++; while (**p && **p != '"') { if (**p == '\\') (*p)++; (*p)++; } if (**p) (*p)++; }
+            if (**p == '"') { (*p)++; while (**p && **p != '"') { if (**p == '\\') { (*p)++; if (!**p) break; } (*p)++; } if (**p) (*p)++; }
             else if (**p == '{') { d++; (*p)++; }
             else if (**p == '}') { d--; (*p)++; }
             else (*p)++;
@@ -169,7 +170,7 @@ static void skip_value(const char **p) {
     } else if (**p == '[') {
         int d = 1; (*p)++;
         while (**p && d > 0) {
-            if (**p == '"') { (*p)++; while (**p && **p != '"') { if (**p == '\\') (*p)++; (*p)++; } if (**p) (*p)++; }
+            if (**p == '"') { (*p)++; while (**p && **p != '"') { if (**p == '\\') { (*p)++; if (!**p) break; } (*p)++; } if (**p) (*p)++; }
             else if (**p == '[') { d++; (*p)++; }
             else if (**p == ']') { d--; (*p)++; }
             else (*p)++;
@@ -205,8 +206,13 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
     json[size] = '\0';
 
     vox_tokenizer_t *tok = (vox_tokenizer_t *)calloc(1, sizeof(vox_tokenizer_t));
+    if (!tok) {
+        free(json);
+        return NULL;
+    }
     tok->vocab = (char **)calloc(MAX_VOCAB, sizeof(char *));
     tok->special = (char **)calloc(MAX_SPECIAL, sizeof(char *));
+    if (!tok->vocab || !tok->special) goto fail;
     tok->bos_id = 1;  /* <s> */
     tok->eos_id = 2;  /* </s> */
 
@@ -263,9 +269,12 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                 if (rank >= 0 && rank < MAX_VOCAB && token_bytes[0]) {
                     char decoded[MAX_TOKEN_LEN];
                     int len = b64_decode(token_bytes, decoded, sizeof(decoded));
-                    tok->vocab[rank] = (char *)malloc(len + 1);
-                    memcpy(tok->vocab[rank], decoded, len);
-                    tok->vocab[rank][len] = '\0';
+                    char *copy = (char *)malloc((size_t)len + 1);
+                    if (!copy) goto fail;
+                    memcpy(copy, decoded, (size_t)len);
+                    copy[len] = '\0';
+                    free(tok->vocab[rank]);
+                    tok->vocab[rank] = copy;
                     if (rank >= tok->n_vocab) tok->n_vocab = rank + 1;
                 }
             }
@@ -305,7 +314,10 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                 if (*p == '}') p++;
 
                 if (rank >= 0 && rank < MAX_SPECIAL && token_str[0]) {
-                    tok->special[rank] = strdup(token_str);
+                    char *copy = strdup(token_str);
+                    if (!copy) goto fail;
+                    free(tok->special[rank]);
+                    tok->special[rank] = copy;
                     if (rank >= tok->n_special) tok->n_special = rank + 1;
                 }
             }
@@ -360,7 +372,8 @@ char *vox_tokenizer_decode_seq(vox_tokenizer_t *tok, const int *tokens, int n_to
         if (s) total += strlen(s);
     }
 
-    char *result = (char *)malloc(total + 1);
+    char *result = (char *)malloc((size_t)total + 1);
+    if (!result) return NULL;
     result[0] = '\0';
     int pos = 0;
 
