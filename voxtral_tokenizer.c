@@ -14,6 +14,7 @@
  */
 
 #include "voxtral_tokenizer.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,8 @@ static const int b64_table[256] = {
 
 static int b64_decode(const char *in, char *out, int max_out) {
     int len = 0;
-    int val = 0, bits = 0;
+    unsigned int val = 0;
+    int bits = 0;
 
     for (; *in; in++) {
         int c = b64_table[(unsigned char)*in];
@@ -68,12 +70,12 @@ static int b64_decode(const char *in, char *out, int max_out) {
             if (*in == '=') break;
             continue;
         }
-        val = (val << 6) | c;
+        val = (val << 6) | (unsigned int)c;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             if (len < max_out - 1) {
-                out[len++] = (char)((val >> bits) & 0xFF);
+                out[len++] = (char)((val >> bits) & 0xFFu);
             }
         }
     }
@@ -149,11 +151,18 @@ static long parse_long(const char **p) {
     skip_ws(p);
     long val = 0;
     int neg = 0;
+    int overflow = 0;
     if (**p == '-') { neg = 1; (*p)++; }
     while (**p >= '0' && **p <= '9') {
-        val = val * 10 + (**p - '0');
+        int digit = **p - '0';
+        if (val > (LONG_MAX - digit) / 10) {
+            overflow = 1;
+        } else {
+            val = val * 10 + digit;
+        }
         (*p)++;
     }
+    if (overflow) return -1;
     return neg ? -val : val;
 }
 
@@ -250,7 +259,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                 if (*p != '{') break;
                 p++;
 
-                int rank = -1;
+                long rank = -1;
                 char token_bytes[512] = {0};
 
                 while (*p && *p != '}') {
@@ -264,7 +273,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                     skip_ws(&p);
 
                     if (strcmp(k, "rank") == 0) {
-                        rank = (int)parse_long(&p);
+                        rank = parse_long(&p);
                     } else if (strcmp(k, "token_bytes") == 0) {
                         parse_str(&p, token_bytes, sizeof(token_bytes));
                     } else {
@@ -282,7 +291,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                     copy[len] = '\0';
                     free(tok->vocab[rank]);
                     tok->vocab[rank] = copy;
-                    if (rank >= tok->n_vocab) tok->n_vocab = rank + 1;
+                    if (rank >= tok->n_vocab) tok->n_vocab = (int)rank + 1;
                 }
             }
             if (*p == ']') p++;
@@ -297,7 +306,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                 if (*p != '{') break;
                 p++;
 
-                int rank = -1;
+                long rank = -1;
                 char token_str[256] = {0};
 
                 while (*p && *p != '}') {
@@ -311,7 +320,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                     skip_ws(&p);
 
                     if (strcmp(k, "rank") == 0) {
-                        rank = (int)parse_long(&p);
+                        rank = parse_long(&p);
                     } else if (strcmp(k, "token_str") == 0) {
                         parse_str(&p, token_str, sizeof(token_str));
                     } else {
@@ -325,7 +334,7 @@ vox_tokenizer_t *vox_tokenizer_load(const char *path) {
                     if (!copy) goto fail;
                     free(tok->special[rank]);
                     tok->special[rank] = copy;
-                    if (rank >= tok->n_special) tok->n_special = rank + 1;
+                    if (rank >= tok->n_special) tok->n_special = (int)rank + 1;
                 }
             }
             if (*p == ']') p++;

@@ -144,17 +144,49 @@ static int parse_tensor_entry(const char **p, safetensor_t *t) {
                 int depth = 1;
                 (*p)++;
                 while (**p && depth > 0) {
-                    if (**p == '[') depth++;
-                    else if (**p == ']') depth--;
-                    (*p)++;
+                    if (**p == '"') {
+                        (*p)++;
+                        while (**p && **p != '"') {
+                            if (**p == '\\') {
+                                (*p)++;
+                                if (!**p) break;
+                            }
+                            (*p)++;
+                        }
+                        if (**p == '"') (*p)++;
+                    } else if (**p == '[') {
+                        depth++;
+                        (*p)++;
+                    } else if (**p == ']') {
+                        depth--;
+                        (*p)++;
+                    } else {
+                        (*p)++;
+                    }
                 }
             } else if (**p == '{') {
                 int depth = 1;
                 (*p)++;
                 while (**p && depth > 0) {
-                    if (**p == '{') depth++;
-                    else if (**p == '}') depth--;
-                    (*p)++;
+                    if (**p == '"') {
+                        (*p)++;
+                        while (**p && **p != '"') {
+                            if (**p == '\\') {
+                                (*p)++;
+                                if (!**p) break;
+                            }
+                            (*p)++;
+                        }
+                        if (**p == '"') (*p)++;
+                    } else if (**p == '{') {
+                        depth++;
+                        (*p)++;
+                    } else if (**p == '}') {
+                        depth--;
+                        (*p)++;
+                    } else {
+                        (*p)++;
+                    }
                 }
             } else {
                 while (**p && **p != ',' && **p != '}') (*p)++;
